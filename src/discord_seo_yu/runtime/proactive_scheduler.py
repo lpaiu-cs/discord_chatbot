@@ -11,6 +11,11 @@ from discord_seo_yu.brain.cogbot_provider import CogbotProvider
 from discord_seo_yu.config import BotConfig
 from discord_seo_yu.discord.reply_formatter import chunk_reply
 from discord_seo_yu.eval.jsonl_logger import JsonlTurnLogger
+from discord_seo_yu.runtime.normalization import (
+    NormalizedRespondResult,
+    normalize_propose_result,
+    normalize_respond_result,
+)
 from discord_seo_yu.runtime.runtime_guard import DiscordRuntimeGuard
 
 logger = logging.getLogger(__name__)
@@ -110,8 +115,9 @@ class ProactiveScheduler:
         started = time.perf_counter()
         proposal_result = await self.cogbot_provider.propose(scope)
         propose_latency_ms = (time.perf_counter() - started) * 1000
-        proposal = _extract_proposal(proposal_result)
-        proposal_id = _payload_id(proposal_result, proposal, "proposal_id")
+        normalized_proposal = normalize_propose_result(proposal_result)
+        proposal = normalized_proposal.proposal
+        proposal_id = normalized_proposal.proposal_id
         self.turn_logger.log_cogbot_call(
             endpoint="/ambient/propose",
             latency_ms=propose_latency_ms,
@@ -120,10 +126,20 @@ class ProactiveScheduler:
             channel_id=channel_id,
             thread_id=thread_id,
             proposal_id=proposal_id,
+            provider=_provider_name(self.cogbot_provider),
+            full_mode=self.config.full_mode_requested,
+            cogbot_ambient_mode=self.config.cogbot_expected_ambient_mode or "unknown",
+            cogbot_suppressed=not normalized_proposal.has_proposal,
+            cogbot_reasons=normalized_proposal.reasons,
+            cogbot_blocked_by=normalized_proposal.blocked_by,
             error=_payload_error(proposal_result),
         )
 
-        if proposal is None or _proposal_action(proposal) in {"suppress", "ignore"}:
+        if (
+            normalized_proposal.malformed
+            or not normalized_proposal.has_proposal
+            or normalized_proposal.action in {"suppress", "ignore"}
+        ):
             decision = {
                 "route": route,
                 "channel_id": channel_id,
@@ -132,7 +148,14 @@ class ProactiveScheduler:
                 "should_speak": False,
                 "would_send": False,
                 "sent": False,
-                "suppress_reasons": ["no_proposal" if proposal is None else _proposal_action(proposal)],
+                "cogbot_suppressed": not normalized_proposal.malformed,
+                "runtime_blocked": False,
+                "suppress_reasons": normalized_proposal.reasons
+                or [normalized_proposal.action if proposal is not None else "no_proposal"],
+                "cogbot_reasons": normalized_proposal.reasons,
+                "cogbot_blocked_by": normalized_proposal.blocked_by,
+                "stale_proposal_detected": "stale_proposal" in normalized_proposal.blocked_by,
+                "error": "malformed_propose_response" if normalized_proposal.malformed else None,
             }
             self._log_send_decision(decision, guild_id=guild_id, thread_id=thread_id)
             self._record_last_decision(channel_id, decision)
@@ -152,8 +175,8 @@ class ProactiveScheduler:
         started = time.perf_counter()
         response = await self.cogbot_provider.respond(respond_request)
         respond_latency_ms = (time.perf_counter() - started) * 1000
-        response_id = _payload_id(response, None, "response_id")
-        should_speak = _should_speak(response)
+        normalized_response = normalize_respond_result(response)
+        response_id = normalized_response.response_id
         self.turn_logger.log_cogbot_call(
             endpoint="/respond",
             latency_ms=respond_latency_ms,
@@ -164,7 +187,13 @@ class ProactiveScheduler:
             proposal_id=proposal_id,
             respond_request_id=respond_request_id,
             response_id=response_id,
-            should_speak=should_speak,
+            should_speak=normalized_response.should_speak,
+            provider=_provider_name(self.cogbot_provider),
+            full_mode=self.config.full_mode_requested,
+            cogbot_ambient_mode=self.config.cogbot_expected_ambient_mode or "unknown",
+            cogbot_suppressed=not normalized_response.should_speak,
+            cogbot_reasons=normalized_response.reasons,
+            cogbot_blocked_by=normalized_response.blocked_by,
             error=_payload_error(response),
         )
         decision = await self.dispatch_respond_result(
@@ -194,17 +223,26 @@ class ProactiveScheduler:
         proposal_id: str | None = None,
         respond_request_id: str | None = None,
     ) -> dict[str, Any]:
-        should_speak = _should_speak(response)
-        reply = _reply_text(response)
-        response_id = _payload_id(response, None, "response_id")
+        normalized = normalize_respond_result(response)
+        should_speak = normalized.should_speak
+        reply = normalized.reply
+        response_id = normalized.response_id
+        proposal_id = proposal_id or normalized.proposal_id
         shadow_mode = self.shadow_mode_provider()
         suppress_reasons: list[str] = []
         would_send = bool(should_speak and reply)
         sent = False
         blocked_by_runtime_guard = False
+        send_message_id: str | None = None
+        error: str | None = None
+        bot_self_observe_sent = False
+        bot_self_observe_error: str | None = None
 
-        if not should_speak:
-            suppress_reasons.append("should_speak_false")
+        if normalized.malformed:
+            suppress_reasons.extend(normalized.reasons or ["malformed_respond_response"])
+            would_send = False
+        elif not should_speak:
+            suppress_reasons.extend(normalized.reasons or ["should_speak_false"])
         elif not reply:
             suppress_reasons.append("empty_reply")
             logger.warning("Cogbot response requested speech but returned an empty reply.")
@@ -212,6 +250,7 @@ class ProactiveScheduler:
             guard_decision = self.runtime_guard.check_send(
                 channel_id=channel_id,
                 proposal_id=proposal_id,
+                response_id=response_id,
                 discord_message_key=response_id,
             )
             if not guard_decision.allowed:
@@ -221,15 +260,37 @@ class ProactiveScheduler:
             elif shadow_mode:
                 sent = False
             else:
-                for chunk in chunk_reply(reply):
-                    await send_func(chunk)
-                if channel_id is not None:
-                    self.runtime_guard.record_send(
-                        channel_id=channel_id,
-                        proposal_id=proposal_id,
-                        discord_message_key=response_id,
-                    )
-                sent = True
+                try:
+                    for chunk in chunk_reply(reply):
+                        sent_message = await send_func(chunk)
+                        if send_message_id is None:
+                            send_message_id = _string_id(getattr(sent_message, "id", None))
+                    if channel_id is not None:
+                        self.runtime_guard.record_send(
+                            channel_id=channel_id,
+                            proposal_id=proposal_id,
+                            response_id=response_id,
+                            discord_message_key=send_message_id,
+                        )
+                    sent = True
+                except Exception as exc:  # pragma: no cover - Discord runtime defensive guard
+                    error = f"{type(exc).__name__}: {exc}"
+                    sent = False
+                    would_send = True
+                    logger.exception("Discord send failed after cogbot should_speak=true.")
+
+        if sent and send_message_id:
+            bot_self_observe_sent, bot_self_observe_error = await self._observe_bot_send(
+                route=route,
+                guild_id=guild_id,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                send_message_id=send_message_id,
+                reply=reply,
+                proposal_id=proposal_id,
+                response_id=response_id,
+                respond_request_id=respond_request_id,
+            )
 
         decision = {
             "route": route,
@@ -242,12 +303,23 @@ class ProactiveScheduler:
             "respond_request_id": respond_request_id,
             "response_id": response_id,
             "should_speak": should_speak,
+            "speech_act": normalized.speech_act,
             "shadow_mode": shadow_mode,
             "would_send": would_send,
             "sent": sent,
+            "send_message_id": send_message_id,
             "blocked_by_runtime_guard": blocked_by_runtime_guard,
+            "runtime_blocked": blocked_by_runtime_guard,
+            "cogbot_suppressed": not should_speak and not normalized.malformed,
             "suppress_reasons": suppress_reasons,
+            "cogbot_reasons": normalized.reasons,
+            "cogbot_blocked_by": normalized.blocked_by,
+            "bot_self_observe_sent": bot_self_observe_sent,
+            "bot_self_observe_error": bot_self_observe_error,
+            "stale_proposal_detected": False,
+            "duplicate_event_detected": False,
             "reply": reply,
+            "error": error,
         }
         self._log_send_decision(decision, guild_id=guild_id, thread_id=thread_id, user_id=user_id)
         self._record_last_decision(channel_id, decision)
@@ -261,6 +333,7 @@ class ProactiveScheduler:
             "allowed_channels": list(self.config.discord_allowed_channels),
             "shadow_mode": self.shadow_mode_provider(),
             "last_tick_at": self._last_tick_at,
+            "last_decisions": self._last_decisions_by_channel,
         }
 
     def last_decision(self, channel_id: str | None) -> dict[str, Any] | None:
@@ -296,10 +369,110 @@ class ProactiveScheduler:
             would_send=bool(decision.get("would_send")),
             sent=bool(decision.get("sent")),
             blocked_by_runtime_guard=bool(decision.get("blocked_by_runtime_guard")),
+            full_mode=self.config.full_mode_requested,
+            provider=_provider_name(self.cogbot_provider),
+            cogbot_ambient_mode=self.config.cogbot_expected_ambient_mode or "unknown",
+            send_message_id=_string_id(decision.get("send_message_id")),
+            cogbot_suppressed=bool(decision.get("cogbot_suppressed")),
+            runtime_blocked=bool(decision.get("runtime_blocked")),
+            cogbot_reasons=list(decision.get("cogbot_reasons") or []),
+            cogbot_blocked_by=list(decision.get("cogbot_blocked_by") or []),
+            bot_self_observe_sent=bool(decision.get("bot_self_observe_sent")),
+            bot_self_observe_error=_string_id(decision.get("bot_self_observe_error")),
+            stale_proposal_detected=bool(decision.get("stale_proposal_detected")),
+            duplicate_event_detected=bool(decision.get("duplicate_event_detected")),
             suppress_reasons=list(decision.get("suppress_reasons") or []),
             reply=_string_id(decision.get("reply")),
             error=_string_id(decision.get("error")),
         )
+
+    async def _observe_bot_send(
+        self,
+        *,
+        route: str,
+        guild_id: str | None,
+        channel_id: str | None,
+        thread_id: str | None,
+        send_message_id: str,
+        reply: str,
+        proposal_id: str | None,
+        response_id: str | None,
+        respond_request_id: str | None,
+    ) -> tuple[bool, str | None]:
+        observation = {
+            "platform": "discord",
+            "event_type": "message_create",
+            "event_id": send_message_id,
+            "timestamp": None,
+            "workspace_id": guild_id,
+            "channel_id": channel_id,
+            "thread_id": thread_id,
+            "user": {
+                "id": "discord_seo_yu",
+                "display_name": "discord_seo_yu",
+                "is_bot": True,
+                "roles": [],
+                "metadata": {
+                    "source": "discord_seo_yu",
+                    "bot_generated": True,
+                },
+            },
+            "message": {
+                "id": send_message_id,
+                "content": reply,
+                "reply_to_id": None,
+                "attachments": [],
+                "mentions": [],
+                "metadata": {
+                    "source": "discord_seo_yu",
+                    "bot_generated": True,
+                    "proposal_id": proposal_id,
+                    "response_id": response_id,
+                    "respond_request_id": respond_request_id,
+                    "route": route,
+                },
+            },
+            "metadata": {
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "thread_id": thread_id,
+                "message_type": "bot_send",
+                "is_dm": guild_id is None,
+                "is_mention": False,
+                "source": "discord_seo_yu",
+                "bot_generated": True,
+                "proposal_id": proposal_id,
+                "response_id": response_id,
+                "respond_request_id": respond_request_id,
+            },
+        }
+        started = time.perf_counter()
+        try:
+            result = await self.cogbot_provider.observe(observation)
+        except Exception as exc:  # pragma: no cover - defensive runtime guard
+            return False, f"{type(exc).__name__}: {exc}"
+        latency_ms = (time.perf_counter() - started) * 1000
+        error = _payload_error(result)
+        self.turn_logger.log_cogbot_call(
+            endpoint="/observe",
+            latency_ms=latency_ms,
+            route=f"{route}_self_observe",
+            guild_id=guild_id,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            discord_event_id=send_message_id,
+            cogbot_observation_id=_string_id(result.get("observation_id") or result.get("id")),
+            proposal_id=proposal_id,
+            respond_request_id=respond_request_id,
+            response_id=response_id,
+            provider=_provider_name(self.cogbot_provider),
+            full_mode=self.config.full_mode_requested,
+            cogbot_ambient_mode=self.config.cogbot_expected_ambient_mode or "unknown",
+            error=error,
+        )
+        if error:
+            return False, error
+        return True, None
 
 
 def _channel_send_func(channel: Any) -> SendFunc:
@@ -309,28 +482,8 @@ def _channel_send_func(channel: Any) -> SendFunc:
     return send
 
 
-def _extract_proposal(payload: dict[str, Any]) -> dict[str, Any] | None:
-    proposal = payload.get("proposal")
-    if isinstance(proposal, dict):
-        return proposal
-    if payload.get("action") or payload.get("proposal_id") or payload.get("respond_request"):
-        return payload
-    return None
-
-
-def _proposal_action(proposal: dict[str, Any]) -> str:
-    return str(proposal.get("action") or proposal.get("type") or "respond").lower()
-
-
-def _payload_id(
-    payload: dict[str, Any],
-    nested: dict[str, Any] | None,
-    key: str,
-) -> str | None:
-    value = payload.get(key)
-    if value is None and nested is not None:
-        value = nested.get(key)
-    return _string_id(value)
+def _provider_name(provider: Any) -> str:
+    return str(getattr(provider, "name", "cogbot"))
 
 
 def _payload_error(payload: dict[str, Any]) -> str | None:

@@ -20,6 +20,7 @@ class DiscordRuntimeGuard:
         self._last_send_at_by_channel: dict[str, float] = {}
         self._send_timestamps_by_channel: dict[str, list[float]] = {}
         self._sent_proposal_ids: set[str] = set()
+        self._sent_response_ids: set[str] = set()
         self._sent_discord_message_keys: set[str] = set()
 
     def is_channel_allowed(self, channel_id: str | None) -> bool:
@@ -34,6 +35,7 @@ class DiscordRuntimeGuard:
         *,
         channel_id: str | None,
         proposal_id: str | None = None,
+        response_id: str | None = None,
         discord_message_key: str | None = None,
         now: float | None = None,
     ) -> RuntimeGuardDecision:
@@ -50,6 +52,8 @@ class DiscordRuntimeGuard:
                 reasons.append("max_messages_per_hour")
         if proposal_id and proposal_id in self._sent_proposal_ids:
             reasons.append("duplicate_proposal_id")
+        if response_id and response_id in self._sent_response_ids:
+            reasons.append("duplicate_response_id")
         if discord_message_key and discord_message_key in self._sent_discord_message_keys:
             reasons.append("duplicate_discord_message")
         return RuntimeGuardDecision(allowed=not reasons, reasons=reasons)
@@ -59,6 +63,7 @@ class DiscordRuntimeGuard:
         *,
         channel_id: str,
         proposal_id: str | None = None,
+        response_id: str | None = None,
         discord_message_key: str | None = None,
         now: float | None = None,
     ) -> None:
@@ -67,6 +72,8 @@ class DiscordRuntimeGuard:
         self._send_timestamps_by_channel[channel_id] = self._recent_sends(channel_id, current) + [current]
         if proposal_id:
             self._sent_proposal_ids.add(proposal_id)
+        if response_id:
+            self._sent_response_ids.add(response_id)
         if discord_message_key:
             self._sent_discord_message_keys.add(discord_message_key)
 

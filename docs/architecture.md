@@ -55,3 +55,11 @@ The logger writes:
 - `send_decisions.jsonl`
 
 Raw user ids are not stored. Message content is omitted when `LOG_RAW_INPUT=false`.
+
+## Full Mode Notes
+
+In full mode, `COGBOT_AMBIENT_MODE=full` is expected on the cogbot server and `DISCORD_SHADOW_MODE=false` is expected in `discord_seo_yu`.
+
+The shell records `cogbot_suppressed` separately from `runtime_blocked` so social silence is not confused with local Discord safety blocking.
+
+After a successful Discord send, the shell sends a bot-generated self-observation with `proposal_id` and `response_id` when available. If the Discord send fails, self-observe is not sent and the send decision is logged with `sent=false`.

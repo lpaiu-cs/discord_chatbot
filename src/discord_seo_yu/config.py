@@ -94,6 +94,8 @@ class BotConfig:
     brain_http_url: str = "http://127.0.0.1:8000"
     brain_http_timeout_seconds: float = 30.0
     cogbot_brain_url: str = "http://127.0.0.1:8000"
+    cogbot_expected_ambient_mode: str | None = None
+    cogbot_require_ambient_mode_match: bool = False
     cogbot_health_timeout_seconds: float = 5.0
     cogbot_observe_timeout_seconds: float = 10.0
     cogbot_propose_timeout_seconds: float = 10.0
@@ -101,10 +103,13 @@ class BotConfig:
     cogbot_observe_enabled: bool = True
     cogbot_proactive_enabled: bool = True
     cogbot_propose_interval_seconds: float = 45.0
-    cogbot_observe_self_messages: bool = False
+    cogbot_observe_self_messages: bool = True
     discord_hard_send_cooldown_seconds: float = 30.0
     discord_max_bot_messages_per_hour: int = 8
     discord_shadow_mode: bool = True
+    discord_shadow_mode_explicit: bool = False
+    discord_allowed_channels_require_single: bool = False
+    log_raw_input_explicit: bool = False
     privacy_hash_salt: str = "dev-only-change-me"
     log_raw_input: bool = True
 
@@ -142,6 +147,13 @@ class BotConfig:
                 field="BRAIN_HTTP_TIMEOUT_SECONDS",
             ),
             cogbot_brain_url=source.get("COGBOT_BRAIN_URL", "http://127.0.0.1:8000"),
+            cogbot_expected_ambient_mode=_optional_non_empty(
+                source.get("COGBOT_EXPECTED_AMBIENT_MODE")
+            ),
+            cogbot_require_ambient_mode_match=_parse_bool(
+                source.get("COGBOT_REQUIRE_AMBIENT_MODE_MATCH"),
+                default=False,
+            ),
             cogbot_health_timeout_seconds=_parse_float(
                 source.get("COGBOT_HEALTH_TIMEOUT_SECONDS"),
                 default=5.0,
@@ -171,7 +183,7 @@ class BotConfig:
             ),
             cogbot_observe_self_messages=_parse_bool(
                 source.get("COGBOT_OBSERVE_SELF_MESSAGES"),
-                default=False,
+                default=True,
             ),
             discord_hard_send_cooldown_seconds=_parse_non_negative_float(
                 source.get("DISCORD_HARD_SEND_COOLDOWN_SECONDS"),
@@ -184,8 +196,14 @@ class BotConfig:
                 field="DISCORD_MAX_BOT_MESSAGES_PER_HOUR",
             ),
             discord_shadow_mode=_parse_bool(source.get("DISCORD_SHADOW_MODE"), default=True),
+            discord_shadow_mode_explicit="DISCORD_SHADOW_MODE" in source,
+            discord_allowed_channels_require_single=_parse_bool(
+                source.get("DISCORD_ALLOWED_CHANNELS_REQUIRE_SINGLE"),
+                default=False,
+            ),
             privacy_hash_salt=source.get("PRIVACY_HASH_SALT", "dev-only-change-me"),
             log_raw_input=_parse_bool(source.get("LOG_RAW_INPUT"), default=True),
+            log_raw_input_explicit="LOG_RAW_INPUT" in source,
         )
 
     @property
@@ -208,6 +226,8 @@ class BotConfig:
             "brain_http_url": self.brain_http_url,
             "brain_http_timeout_seconds": self.brain_http_timeout_seconds,
             "cogbot_brain_url": self.cogbot_brain_url,
+            "cogbot_expected_ambient_mode": self.cogbot_expected_ambient_mode,
+            "cogbot_require_ambient_mode_match": self.cogbot_require_ambient_mode_match,
             "cogbot_health_timeout_seconds": self.cogbot_health_timeout_seconds,
             "cogbot_observe_timeout_seconds": self.cogbot_observe_timeout_seconds,
             "cogbot_propose_timeout_seconds": self.cogbot_propose_timeout_seconds,
@@ -219,10 +239,65 @@ class BotConfig:
             "discord_hard_send_cooldown_seconds": self.discord_hard_send_cooldown_seconds,
             "discord_max_bot_messages_per_hour": self.discord_max_bot_messages_per_hour,
             "discord_shadow_mode": self.discord_shadow_mode,
+            "discord_shadow_mode_explicit": self.discord_shadow_mode_explicit,
+            "discord_allowed_channels_require_single": self.discord_allowed_channels_require_single,
             "privacy_hash_salt": "***masked***" if self.privacy_hash_salt else "",
             "log_raw_input": self.log_raw_input,
+            "log_raw_input_explicit": self.log_raw_input_explicit,
         }
 
     def __repr__(self) -> str:
         fields = ", ".join(f"{key}={value!r}" for key, value in self.to_safe_dict().items())
         return f"BotConfig({fields})"
+
+    @property
+    def full_mode_requested(self) -> bool:
+        return (
+            self.brain_provider == "cogbot"
+            and self.bot_reply_mode == "social_brain"
+            and self.cogbot_expected_ambient_mode == "full"
+        )
+
+
+def validate_full_mode_config(config: BotConfig, *, require_token: bool = True) -> list[str]:
+    errors: list[str] = []
+    if require_token and not config.discord_bot_token:
+        errors.append("DISCORD_BOT_TOKEN is required for full mode startup.")
+    if config.brain_provider != "cogbot":
+        errors.append("BRAIN_PROVIDER must be cogbot for full mode.")
+    if not config.cogbot_brain_url:
+        errors.append("COGBOT_BRAIN_URL is required.")
+    if config.cogbot_expected_ambient_mode != "full":
+        errors.append("COGBOT_EXPECTED_AMBIENT_MODE must be full.")
+    if not config.discord_shadow_mode_explicit:
+        errors.append("DISCORD_SHADOW_MODE must be explicitly set to false for full mode.")
+    elif config.discord_shadow_mode:
+        errors.append("DISCORD_SHADOW_MODE must be false for full mode.")
+    if not config.cogbot_observe_enabled:
+        errors.append("COGBOT_OBSERVE_ENABLED must be true.")
+    if not config.cogbot_proactive_enabled:
+        errors.append("COGBOT_PROACTIVE_ENABLED must be true.")
+    if not config.bot_enable_message_content:
+        errors.append("BOT_ENABLE_MESSAGE_CONTENT must be true.")
+    if not config.discord_allowed_channels:
+        errors.append("DISCORD_ALLOWED_CHANNELS must include the research channel.")
+    if config.discord_allowed_channels_require_single and len(config.discord_allowed_channels) != 1:
+        errors.append(
+            "DISCORD_ALLOWED_CHANNELS_REQUIRE_SINGLE=true requires exactly one allowed channel."
+        )
+    if config.discord_hard_send_cooldown_seconds <= 0:
+        errors.append("DISCORD_HARD_SEND_COOLDOWN_SECONDS must be greater than zero.")
+    if config.discord_max_bot_messages_per_hour < 1:
+        errors.append("DISCORD_MAX_BOT_MESSAGES_PER_HOUR must be at least 1.")
+    if config.cogbot_propose_interval_seconds <= 0:
+        errors.append("COGBOT_PROPOSE_INTERVAL_SECONDS must be greater than zero.")
+    if not config.log_raw_input_explicit:
+        errors.append("LOG_RAW_INPUT must be explicitly set for full mode.")
+    return errors
+
+
+def _optional_non_empty(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None

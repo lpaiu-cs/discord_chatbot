@@ -156,3 +156,5 @@ python -m compileall src scripts tests
 python -m pytest tests -q
 git diff --check
 ```
+
+For live proactive research-channel preparation, use [.env.full.example](</C:/vs/macro/discord_chatbot/.env.full.example>) and [docs/full-mode-runbook.md](</C:/vs/macro/discord_chatbot/docs/full-mode-runbook.md>). `COGBOT_AMBIENT_MODE=full` is a cogbot server-side setting; `DISCORD_SHADOW_MODE=false` is the Discord shell setting.

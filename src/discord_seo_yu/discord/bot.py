@@ -17,6 +17,7 @@ from discord_seo_yu.discord.event_mapper import (
     build_explicit_respond_request_payload,
     build_message_request,
     build_observation_event_payload,
+    build_slash_observation_event_payload,
     build_slash_command_request,
 )
 from discord_seo_yu.discord.reply_formatter import chunk_reply
@@ -34,6 +35,7 @@ class SeoYuDiscordBot(discord.Client):
         config: BotConfig,
         brain_provider: BrainProvider,
         turn_logger: JsonlTurnLogger,
+        preflight_result: dict[str, Any] | None = None,
     ) -> None:
         intents = discord.Intents.default()
         intents.message_content = config.bot_enable_message_content
@@ -41,9 +43,11 @@ class SeoYuDiscordBot(discord.Client):
         self.config = config
         self.brain_provider = brain_provider
         self.turn_logger = turn_logger
+        self.preflight_result = preflight_result
         self.shadow_mode = config.discord_shadow_mode
         self.runtime_guard = DiscordRuntimeGuard(config)
         self._message_content_warning_logged = False
+        self._observed_event_ids: set[str] = set()
         self.tree = app_commands.CommandTree(self)
         self.proactive_scheduler: ProactiveScheduler | None = None
         if isinstance(brain_provider, CogbotProvider):
@@ -150,10 +154,16 @@ class SeoYuDiscordBot(discord.Client):
             first = False
 
     async def _handle_social_message(self, message: discord.Message) -> None:
+        is_self_message = self._is_self_message(message)
         observation = build_observation_event_payload(
             message,
             bot_user_id=str(self.user.id) if self.user is not None else None,
         )
+        if is_self_message:
+            observation["metadata"]["source"] = "discord_seo_yu"
+            observation["metadata"]["bot_generated"] = True
+            observation["message"]["metadata"]["source"] = "discord_seo_yu"
+            observation["message"]["metadata"]["bot_generated"] = True
         if not self._is_allowed_observation(observation):
             return
         if not self.config.bot_enable_message_content and observation.get("workspace_id"):
@@ -162,6 +172,8 @@ class SeoYuDiscordBot(discord.Client):
         observe_result: dict[str, Any] | None = None
         if self.config.cogbot_observe_enabled:
             observe_result = await self.observe_discord_message(observation, route="message_create")
+        if is_self_message or bool((observe_result or {}).get("duplicate_event_detected")):
+            return
         if self._is_explicit_message(message, observation):
             route = "dm" if bool(observation.get("metadata", {}).get("is_dm")) else "mention"
             prompt = str(observation.get("message", {}).get("content", ""))
@@ -179,7 +191,27 @@ class SeoYuDiscordBot(discord.Client):
         *,
         route: str,
     ) -> dict[str, Any]:
-        self.turn_logger.log_discord_event(observation=observation, route=route)
+        event_id = _string_id(observation.get("event_id"))
+        if event_id and event_id in self._observed_event_ids:
+            self.turn_logger.log_discord_event(
+                observation=observation,
+                route=route,
+                full_mode=self.config.full_mode_requested,
+                provider=self.brain_provider.name,
+                cogbot_ambient_mode=self.config.cogbot_expected_ambient_mode or "unknown",
+                duplicate_event_detected=True,
+                error="duplicate_event_detected",
+            )
+            return {"ok": True, "observed": False, "duplicate_event_detected": True}
+        if event_id:
+            self._observed_event_ids.add(event_id)
+        self.turn_logger.log_discord_event(
+            observation=observation,
+            route=route,
+            full_mode=self.config.full_mode_requested,
+            provider=self.brain_provider.name,
+            cogbot_ambient_mode=self.config.cogbot_expected_ambient_mode or "unknown",
+        )
         started = time.perf_counter()
         error: str | None = None
         try:
@@ -199,6 +231,9 @@ class SeoYuDiscordBot(discord.Client):
             user_id=_nested_user_id(observation),
             discord_event_id=_string_id(observation.get("event_id")),
             cogbot_observation_id=_string_id(result.get("observation_id") or result.get("id")),
+            provider=self.brain_provider.name,
+            full_mode=self.config.full_mode_requested,
+            cogbot_ambient_mode=self.config.cogbot_expected_ambient_mode or "unknown",
             error=error or _string_id(result.get("error")),
         )
         return result
@@ -262,6 +297,10 @@ class SeoYuDiscordBot(discord.Client):
 
     async def respond_to_slash_command(self, interaction: discord.Interaction, prompt: str) -> dict[str, Any]:
         brain_request = build_slash_command_request(interaction, prompt)
+        observation = build_slash_observation_event_payload(interaction, prompt)
+        observe_result: dict[str, Any] | None = None
+        if self.config.cogbot_observe_enabled:
+            observe_result = await self.observe_discord_message(observation, route="slash")
         request = build_explicit_respond_request_payload(
             route="slash",
             prompt=prompt,
@@ -272,7 +311,7 @@ class SeoYuDiscordBot(discord.Client):
             display_name=brain_request.user.display_name,
             is_bot=brain_request.user.is_bot,
             request_id=f"discord-slash-{brain_request.message.id}",
-            event=None,
+            event=observation,
         )
         response = await self.call_cogbot_respond(
             request=request,
@@ -282,7 +321,7 @@ class SeoYuDiscordBot(discord.Client):
             thread_id=brain_request.thread_id,
             user_id=brain_request.user.id,
             discord_event_id=brain_request.message.id,
-            cogbot_observation_id=None,
+            cogbot_observation_id=_string_id((observe_result or {}).get("observation_id") or (observe_result or {}).get("id")),
         )
 
         async def send_func(chunk: str) -> Any:
@@ -296,7 +335,7 @@ class SeoYuDiscordBot(discord.Client):
             thread_id=brain_request.thread_id,
             user_id=brain_request.user.id,
             discord_event_id=brain_request.message.id,
-            cogbot_observation_id=None,
+            cogbot_observation_id=_string_id((observe_result or {}).get("observation_id") or (observe_result or {}).get("id")),
             proposal_id=_string_id(response.get("proposal_id")),
             respond_request_id=_string_id(request.get("respond_request_id")),
             send_func=send_func,
@@ -337,6 +376,9 @@ class SeoYuDiscordBot(discord.Client):
             respond_request_id=_string_id(request.get("respond_request_id")),
             response_id=_string_id(response.get("response_id")),
             should_speak=bool(response.get("should_speak")),
+            provider=self.brain_provider.name,
+            full_mode=self.config.full_mode_requested,
+            cogbot_ambient_mode=self.config.cogbot_expected_ambient_mode or "unknown",
             error=error or _string_id(response.get("error")),
         )
         return response

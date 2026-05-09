@@ -124,6 +124,49 @@ def build_observation_event_payload(
     }
 
 
+def build_slash_observation_event_payload(interaction: Any, prompt: str) -> ObservationEventPayload:
+    user = getattr(interaction, "user", None)
+    channel = getattr(interaction, "channel", None)
+    guild_id = _string_id(getattr(interaction, "guild_id", None))
+    channel_id, thread_id = _channel_and_thread_ids(channel, getattr(interaction, "channel_id", None))
+    interaction_id = _string_id(getattr(interaction, "id", None))
+    return {
+        "platform": "discord",
+        "event_type": "interaction_create",
+        "event_id": interaction_id,
+        "timestamp": _iso_or_none(getattr(interaction, "created_at", None)),
+        "workspace_id": guild_id,
+        "channel_id": channel_id,
+        "thread_id": thread_id,
+        "user": {
+            "id": _string_id(getattr(user, "id", None)) or "unknown",
+            "display_name": _display_name(user),
+            "is_bot": bool(getattr(user, "bot", False)),
+            "roles": _role_metadata(getattr(user, "roles", []) or []),
+            "metadata": {},
+        },
+        "message": {
+            "id": interaction_id,
+            "content": prompt,
+            "reply_to_id": None,
+            "attachments": [],
+            "mentions": [],
+            "metadata": {
+                "command": "ask",
+            },
+        },
+        "metadata": {
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "thread_id": thread_id,
+            "message_type": "slash_command",
+            "is_dm": guild_id is None,
+            "is_mention": False,
+            "jump_url": None,
+        },
+    }
+
+
 def build_explicit_respond_request_payload(
     *,
     route: str,

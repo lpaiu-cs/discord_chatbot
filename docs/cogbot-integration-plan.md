@@ -39,3 +39,4 @@ Reasons:
 - Optional provider plugin discovery.
 - A dedicated optional `CogbotBrainProvider` package if cogbot exposes a stable Python API.
 - Structured schema validation once cogbot's JSON contract stabilizes.
+- A dedicated `/interaction/ack` or send-result endpoint so cogbot can update final intervention state after Discord send success instead of relying on self-observe.
