@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from discord_seo_yu.brain.cogbot_provider import CogbotProvider
 from discord_seo_yu.brain.http_provider import HttpBrainProvider
 from discord_seo_yu.brain.mock_provider import MockBrainProvider
 from discord_seo_yu.brain.provider_factory import create_brain_provider
@@ -19,6 +20,10 @@ def _config(provider: str) -> BotConfig:
 
 def test_mock_provider_created() -> None:
     assert isinstance(create_brain_provider(_config("mock")), MockBrainProvider)
+
+
+def test_cogbot_provider_created() -> None:
+    assert isinstance(create_brain_provider(_config("cogbot")), CogbotProvider)
 
 
 def test_http_provider_created() -> None:

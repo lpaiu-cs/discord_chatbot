@@ -25,6 +25,9 @@ class JsonlTurnLogger:
         self.privacy_hash_salt = privacy_hash_salt
         self.log_raw_input = log_raw_input
         self.path = self.log_dir / "turns.jsonl"
+        self.discord_events_path = self.log_dir / "discord_events.jsonl"
+        self.cogbot_calls_path = self.log_dir / "cogbot_calls.jsonl"
+        self.send_decisions_path = self.log_dir / "send_decisions.jsonl"
 
     def log_turn(
         self,
@@ -53,5 +56,139 @@ class JsonlTurnLogger:
             "error": error,
         }
         sanitized = redact_secret_fields(item)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(sanitized, ensure_ascii=False, sort_keys=True) + "\n")
+        self._write_jsonl(self.path, sanitized)
+
+    def log_discord_event(
+        self,
+        *,
+        observation: dict[str, object],
+        route: str,
+        error: str | None = None,
+    ) -> None:
+        user = observation.get("user") if isinstance(observation.get("user"), dict) else {}
+        message = observation.get("message") if isinstance(observation.get("message"), dict) else {}
+        item = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "discord_event_id": observation.get("event_id"),
+            "cogbot_observation_id": None,
+            "proposal_id": None,
+            "respond_request_id": None,
+            "response_id": None,
+            "guild_id": observation.get("workspace_id"),
+            "channel_id": observation.get("channel_id"),
+            "thread_id": observation.get("thread_id"),
+            "user_id_hash": _hash_or_none(user.get("id"), self.privacy_hash_salt),
+            "route": route,
+            "cogbot_endpoint": None,
+            "cogbot_latency_ms": None,
+            "should_speak": None,
+            "shadow_mode": None,
+            "would_send": None,
+            "sent": None,
+            "blocked_by_runtime_guard": False,
+            "input_text": message.get("content") if self.log_raw_input else None,
+            "error": error,
+        }
+        self._write_jsonl(self.discord_events_path, redact_secret_fields(item))
+
+    def log_cogbot_call(
+        self,
+        *,
+        endpoint: str,
+        latency_ms: float,
+        route: str,
+        guild_id: str | None = None,
+        channel_id: str | None = None,
+        thread_id: str | None = None,
+        user_id: str | None = None,
+        discord_event_id: str | None = None,
+        cogbot_observation_id: str | None = None,
+        proposal_id: str | None = None,
+        respond_request_id: str | None = None,
+        response_id: str | None = None,
+        should_speak: bool | None = None,
+        error: str | None = None,
+    ) -> None:
+        item = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "discord_event_id": discord_event_id,
+            "cogbot_observation_id": cogbot_observation_id,
+            "proposal_id": proposal_id,
+            "respond_request_id": respond_request_id,
+            "response_id": response_id,
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "thread_id": thread_id,
+            "user_id_hash": _hash_or_none(user_id, self.privacy_hash_salt),
+            "route": route,
+            "cogbot_endpoint": endpoint,
+            "cogbot_latency_ms": round(latency_ms, 3),
+            "should_speak": should_speak,
+            "shadow_mode": None,
+            "would_send": None,
+            "sent": None,
+            "blocked_by_runtime_guard": False,
+            "error": error,
+        }
+        self._write_jsonl(self.cogbot_calls_path, redact_secret_fields(item))
+
+    def log_send_decision(
+        self,
+        *,
+        route: str,
+        guild_id: str | None,
+        channel_id: str | None,
+        thread_id: str | None,
+        user_id: str | None = None,
+        discord_event_id: str | None = None,
+        cogbot_observation_id: str | None = None,
+        proposal_id: str | None = None,
+        respond_request_id: str | None = None,
+        response_id: str | None = None,
+        should_speak: bool | None = None,
+        shadow_mode: bool,
+        would_send: bool,
+        sent: bool,
+        blocked_by_runtime_guard: bool,
+        suppress_reasons: list[str] | None = None,
+        reply: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        item = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "discord_event_id": discord_event_id,
+            "cogbot_observation_id": cogbot_observation_id,
+            "proposal_id": proposal_id,
+            "respond_request_id": respond_request_id,
+            "response_id": response_id,
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "thread_id": thread_id,
+            "user_id_hash": _hash_or_none(user_id, self.privacy_hash_salt),
+            "route": route,
+            "cogbot_endpoint": None,
+            "cogbot_latency_ms": None,
+            "should_speak": should_speak,
+            "shadow_mode": shadow_mode,
+            "would_send": would_send,
+            "sent": sent,
+            "blocked_by_runtime_guard": blocked_by_runtime_guard,
+            "suppress_reasons": suppress_reasons or [],
+            "reply_summary": {
+                "length": len(reply or ""),
+                "preview": (reply or "")[:120] if self.log_raw_input else None,
+            },
+            "error": error,
+        }
+        self._write_jsonl(self.send_decisions_path, redact_secret_fields(item))
+
+    def _write_jsonl(self, path: Path, item: dict[str, object]) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def _hash_or_none(value: object, salt: str) -> str | None:
+    if value is None:
+        return None
+    return stable_hash(str(value), salt)

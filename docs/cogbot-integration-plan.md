@@ -1,27 +1,41 @@
 # Cogbot Integration Plan
 
-Cogbot is treated as an independent brain backend, not as code owned by this Discord bot runtime.
+Cogbot integration is now through the HTTP social brain boundary.
 
-## Supported Future Connection Models
+## Current Boundary
 
-1. Run cogbot as a separate HTTP server and connect through `HttpBrainProvider`.
-2. Implement `CogbotBrainProvider` as a separate optional dependency.
-3. Register providers through a plugin entrypoint so the core bot can discover optional backends.
+`discord_seo_yu` calls:
 
-## Recommended Model
+- `GET /health`
+- `POST /observe`
+- `POST /ambient/propose`
+- `POST /respond`
 
-Use an HTTP boundary first.
+The Discord shell does not import cogbot and does not implement deep social reasoning.
+
+## Expected Cogbot Responsibilities
+
+Cogbot should:
+
+- Accept Discord observation events from `/observe`.
+- Build and maintain social context internally.
+- Return proactive intervention proposals from `/ambient/propose`.
+- Return `/respond` results with `should_speak` and `reply`.
+- Treat `should_speak=false` as normal silence.
+
+## Recommended Runtime
+
+Run cogbot as a separate HTTP server.
 
 Reasons:
 
-- Reduces repository coupling.
+- Keeps repository coupling low.
 - Separates Discord bot lifecycle from brain lifecycle.
-- Allows the same Discord runtime to compare cogbot with mock, OpenAI, local LLM, or other backends.
-- Keeps the bot useful as an eval environment even when cogbot is unavailable.
+- Allows the same Discord shell to evaluate future backends.
+- Makes shadow-mode evaluation possible before live Discord sends.
 
-## Non-Goals For This Phase
+## Future Optional Extensions
 
-- No direct import from `C:\vs\cogbot`.
-- No cogbot package dependency.
-- No cogbot-specific memory, retrieval, or persona policy in the Discord runtime.
-- No `CogbotBrainProvider` implementation until cogbot's brain API is stable.
+- Optional provider plugin discovery.
+- A dedicated optional `CogbotBrainProvider` package if cogbot exposes a stable Python API.
+- Structured schema validation once cogbot's JSON contract stabilizes.

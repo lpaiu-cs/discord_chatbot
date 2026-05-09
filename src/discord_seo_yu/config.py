@@ -39,6 +39,30 @@ def _parse_float(value: str | None, *, default: float, field: str) -> float:
     return parsed
 
 
+def _parse_non_negative_float(value: str | None, *, default: float, field: str) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise ConfigError(f"{field} must be a number.") from exc
+    if parsed < 0:
+        raise ConfigError(f"{field} must be zero or greater.")
+    return parsed
+
+
+def _parse_int(value: str | None, *, default: int, field: str) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise ConfigError(f"{field} must be an integer.") from exc
+    if parsed < 0:
+        raise ConfigError(f"{field} must be zero or greater.")
+    return parsed
+
+
 def load_env_file(path: str | Path = ".env", *, env: os._Environ[str] | None = None) -> None:
     """Load simple KEY=VALUE pairs without adding a runtime dependency."""
 
@@ -60,14 +84,27 @@ def load_env_file(path: str | Path = ".env", *, env: os._Environ[str] | None = N
 class BotConfig:
     discord_bot_token: str
     discord_allowed_guilds: tuple[str, ...] = ()
+    discord_allowed_channels: tuple[str, ...] = ()
     discord_admin_users: tuple[str, ...] = ()
-    bot_reply_mode: str = "mention_or_dm"
-    bot_enable_message_content: bool = False
+    bot_reply_mode: str = "social_brain"
+    bot_enable_message_content: bool = True
     bot_log_dir: str = "logs"
     bot_env: str = "dev"
-    brain_provider: str = "mock"
+    brain_provider: str = "cogbot"
     brain_http_url: str = "http://127.0.0.1:8000"
     brain_http_timeout_seconds: float = 30.0
+    cogbot_brain_url: str = "http://127.0.0.1:8000"
+    cogbot_health_timeout_seconds: float = 5.0
+    cogbot_observe_timeout_seconds: float = 10.0
+    cogbot_propose_timeout_seconds: float = 10.0
+    cogbot_respond_timeout_seconds: float = 45.0
+    cogbot_observe_enabled: bool = True
+    cogbot_proactive_enabled: bool = True
+    cogbot_propose_interval_seconds: float = 45.0
+    cogbot_observe_self_messages: bool = False
+    discord_hard_send_cooldown_seconds: float = 30.0
+    discord_max_bot_messages_per_hour: int = 8
+    discord_shadow_mode: bool = True
     privacy_hash_salt: str = "dev-only-change-me"
     log_raw_input: bool = True
 
@@ -82,25 +119,71 @@ class BotConfig:
         token = source.get("DISCORD_BOT_TOKEN", "")
         if require_token and not token:
             raise ConfigError("DISCORD_BOT_TOKEN is required.")
+        reply_mode = source.get("BOT_REPLY_MODE", "social_brain")
+        default_provider = "cogbot" if reply_mode == "social_brain" else "mock"
 
         return cls(
             discord_bot_token=token,
             discord_allowed_guilds=_parse_csv(source.get("DISCORD_ALLOWED_GUILDS")),
+            discord_allowed_channels=_parse_csv(source.get("DISCORD_ALLOWED_CHANNELS")),
             discord_admin_users=_parse_csv(source.get("DISCORD_ADMIN_USERS")),
-            bot_reply_mode=source.get("BOT_REPLY_MODE", "mention_or_dm"),
+            bot_reply_mode=reply_mode,
             bot_enable_message_content=_parse_bool(
                 source.get("BOT_ENABLE_MESSAGE_CONTENT"),
-                default=False,
+                default=True,
             ),
             bot_log_dir=source.get("BOT_LOG_DIR", "logs"),
             bot_env=source.get("BOT_ENV", "dev"),
-            brain_provider=source.get("BRAIN_PROVIDER", "mock").strip().lower(),
+            brain_provider=source.get("BRAIN_PROVIDER", default_provider).strip().lower(),
             brain_http_url=source.get("BRAIN_HTTP_URL", "http://127.0.0.1:8000"),
             brain_http_timeout_seconds=_parse_float(
                 source.get("BRAIN_HTTP_TIMEOUT_SECONDS"),
                 default=30.0,
                 field="BRAIN_HTTP_TIMEOUT_SECONDS",
             ),
+            cogbot_brain_url=source.get("COGBOT_BRAIN_URL", "http://127.0.0.1:8000"),
+            cogbot_health_timeout_seconds=_parse_float(
+                source.get("COGBOT_HEALTH_TIMEOUT_SECONDS"),
+                default=5.0,
+                field="COGBOT_HEALTH_TIMEOUT_SECONDS",
+            ),
+            cogbot_observe_timeout_seconds=_parse_float(
+                source.get("COGBOT_OBSERVE_TIMEOUT_SECONDS"),
+                default=10.0,
+                field="COGBOT_OBSERVE_TIMEOUT_SECONDS",
+            ),
+            cogbot_propose_timeout_seconds=_parse_float(
+                source.get("COGBOT_PROPOSE_TIMEOUT_SECONDS"),
+                default=10.0,
+                field="COGBOT_PROPOSE_TIMEOUT_SECONDS",
+            ),
+            cogbot_respond_timeout_seconds=_parse_float(
+                source.get("COGBOT_RESPOND_TIMEOUT_SECONDS"),
+                default=45.0,
+                field="COGBOT_RESPOND_TIMEOUT_SECONDS",
+            ),
+            cogbot_observe_enabled=_parse_bool(source.get("COGBOT_OBSERVE_ENABLED"), default=True),
+            cogbot_proactive_enabled=_parse_bool(source.get("COGBOT_PROACTIVE_ENABLED"), default=True),
+            cogbot_propose_interval_seconds=_parse_float(
+                source.get("COGBOT_PROPOSE_INTERVAL_SECONDS"),
+                default=45.0,
+                field="COGBOT_PROPOSE_INTERVAL_SECONDS",
+            ),
+            cogbot_observe_self_messages=_parse_bool(
+                source.get("COGBOT_OBSERVE_SELF_MESSAGES"),
+                default=False,
+            ),
+            discord_hard_send_cooldown_seconds=_parse_non_negative_float(
+                source.get("DISCORD_HARD_SEND_COOLDOWN_SECONDS"),
+                default=30.0,
+                field="DISCORD_HARD_SEND_COOLDOWN_SECONDS",
+            ),
+            discord_max_bot_messages_per_hour=_parse_int(
+                source.get("DISCORD_MAX_BOT_MESSAGES_PER_HOUR"),
+                default=8,
+                field="DISCORD_MAX_BOT_MESSAGES_PER_HOUR",
+            ),
+            discord_shadow_mode=_parse_bool(source.get("DISCORD_SHADOW_MODE"), default=True),
             privacy_hash_salt=source.get("PRIVACY_HASH_SALT", "dev-only-change-me"),
             log_raw_input=_parse_bool(source.get("LOG_RAW_INPUT"), default=True),
         )
@@ -115,6 +198,7 @@ class BotConfig:
         return {
             "discord_bot_token": self.masked_token,
             "discord_allowed_guilds": self.discord_allowed_guilds,
+            "discord_allowed_channels": self.discord_allowed_channels,
             "discord_admin_users": self.discord_admin_users,
             "bot_reply_mode": self.bot_reply_mode,
             "bot_enable_message_content": self.bot_enable_message_content,
@@ -123,6 +207,18 @@ class BotConfig:
             "brain_provider": self.brain_provider,
             "brain_http_url": self.brain_http_url,
             "brain_http_timeout_seconds": self.brain_http_timeout_seconds,
+            "cogbot_brain_url": self.cogbot_brain_url,
+            "cogbot_health_timeout_seconds": self.cogbot_health_timeout_seconds,
+            "cogbot_observe_timeout_seconds": self.cogbot_observe_timeout_seconds,
+            "cogbot_propose_timeout_seconds": self.cogbot_propose_timeout_seconds,
+            "cogbot_respond_timeout_seconds": self.cogbot_respond_timeout_seconds,
+            "cogbot_observe_enabled": self.cogbot_observe_enabled,
+            "cogbot_proactive_enabled": self.cogbot_proactive_enabled,
+            "cogbot_propose_interval_seconds": self.cogbot_propose_interval_seconds,
+            "cogbot_observe_self_messages": self.cogbot_observe_self_messages,
+            "discord_hard_send_cooldown_seconds": self.discord_hard_send_cooldown_seconds,
+            "discord_max_bot_messages_per_hour": self.discord_max_bot_messages_per_hour,
+            "discord_shadow_mode": self.discord_shadow_mode,
             "privacy_hash_salt": "***masked***" if self.privacy_hash_salt else "",
             "log_raw_input": self.log_raw_input,
         }

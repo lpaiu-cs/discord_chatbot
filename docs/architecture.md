@@ -1,40 +1,57 @@
 # Architecture
 
-This project is a Discord transport/runtime/eval layer with a pluggable brain backend.
+`discord_seo_yu` is the Discord shell for a separate cogbot social brain.
 
 ```text
-Discord Gateway / Slash Command
-  -> Discord Runtime
-  -> Event Mapper
-  -> BrainRequest
-  -> BrainProvider Interface
-       -> MockBrainProvider
-       -> HttpBrainProvider
-       -> Future CogbotBrainProvider
-  -> BrainResponse
+Discord Gateway
+  -> discord_seo_yu event mapper
+  -> POST /observe
+  -> scheduler tick
+  -> POST /ambient/propose
+  -> optional POST /respond
+  -> if should_speak=true, send candidate
+  -> Discord runtime guard
   -> ReplyFormatter
-  -> Discord Reply
-  -> JSONL Eval Logger
+  -> Discord Reply, unless shadow mode is enabled
+  -> JSONL eval logs
 ```
 
-## Runtime Boundaries
+## Responsibilities
 
-The Discord runtime owns Discord connection lifecycle, slash commands, conservative message-event policy, response chunking, and turn logging.
+`discord_seo_yu` owns:
 
-The event mapper only converts Discord-shaped objects into `BrainRequest`. It does not call providers, run memory logic, or implement persona behavior.
+- Discord gateway events and slash commands.
+- Allowed guild/channel checks.
+- Message-to-observation mapping.
+- Scheduler ticks for proactive proposals.
+- Discord send cooldown, per-hour cap, duplicate proposal/message guards.
+- Shadow mode.
+- Local JSONL eval logs.
 
-The brain provider interface owns backend calls through:
+Cogbot owns:
 
-- `health() -> BrainHealth`
-- `chat(request: BrainRequest) -> BrainResponse`
+- Social context construction.
+- Ambient judgment.
+- Speech act selection.
+- Final `should_speak` decision.
 
-The eval logger records each turn as JSONL with privacy protection.
+## HTTP Boundary
 
-## Provider Boundary
+The Discord shell calls cogbot through JSON over HTTP:
 
-The core bot supports:
+- `GET /health`
+- `POST /observe`
+- `POST /ambient/propose`
+- `POST /respond`
 
-- `MockBrainProvider` for Discord runtime validation.
-- `HttpBrainProvider` for replaceable external brain servers.
+No cogbot Python package is imported by the Discord shell.
 
-`CogbotBrainProvider` is intentionally not implemented in this phase. Cogbot should be connected later as an independent backend, preferably over HTTP.
+## Logging
+
+The logger writes:
+
+- `discord_events.jsonl`
+- `cogbot_calls.jsonl`
+- `send_decisions.jsonl`
+
+Raw user ids are not stored. Message content is omitted when `LOG_RAW_INPUT=false`.

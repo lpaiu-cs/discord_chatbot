@@ -9,6 +9,7 @@ from discord_seo_yu.brain.types import (
     BrainRouting,
     BrainUser,
 )
+from discord_seo_yu.brain.cogbot_types import ObservationEventPayload, RespondRequestPayload
 
 
 def build_slash_command_request(interaction: Any, prompt: str) -> BrainRequest:
@@ -74,6 +75,89 @@ def build_message_request(
     )
 
 
+def build_observation_event_payload(
+    message: Any,
+    *,
+    bot_user_id: str | None = None,
+    content_override: str | None = None,
+) -> ObservationEventPayload:
+    author = getattr(message, "author", None)
+    guild = getattr(message, "guild", None)
+    channel = getattr(message, "channel", None)
+    guild_id = _string_id(getattr(guild, "id", None))
+    channel_id, thread_id = _channel_and_thread_ids(channel, getattr(channel, "id", None))
+    message_id = _string_id(getattr(message, "id", None))
+    content = content_override if content_override is not None else str(getattr(message, "content", ""))
+    is_dm = guild_id is None
+    return {
+        "platform": "discord",
+        "event_type": "message_create",
+        "event_id": message_id,
+        "timestamp": _iso_or_none(getattr(message, "created_at", None)),
+        "workspace_id": guild_id,
+        "channel_id": channel_id,
+        "thread_id": thread_id,
+        "user": {
+            "id": _string_id(getattr(author, "id", None)) or "unknown",
+            "display_name": _display_name(author),
+            "is_bot": bool(getattr(author, "bot", False)),
+            "roles": _role_metadata(getattr(author, "roles", []) or []),
+            "metadata": {},
+        },
+        "message": {
+            "id": message_id,
+            "content": content,
+            "reply_to_id": _reply_to_id(message),
+            "attachments": _observation_attachment_metadata(getattr(message, "attachments", []) or []),
+            "mentions": _mention_metadata(getattr(message, "mentions", []) or []),
+            "metadata": {},
+        },
+        "metadata": {
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "thread_id": thread_id,
+            "message_type": str(getattr(message, "type", "default")),
+            "is_dm": is_dm,
+            "is_mention": _is_bot_mention(message, bot_user_id),
+            "jump_url": getattr(message, "jump_url", None),
+        },
+    }
+
+
+def build_explicit_respond_request_payload(
+    *,
+    route: str,
+    prompt: str,
+    guild_id: str | None,
+    channel_id: str | None,
+    thread_id: str | None,
+    user_id: str,
+    display_name: str | None,
+    is_bot: bool,
+    request_id: str,
+    event: ObservationEventPayload | None = None,
+) -> RespondRequestPayload:
+    return {
+        "respond_request_id": request_id,
+        "platform": "discord",
+        "route": route,
+        "prompt": prompt,
+        "workspace_id": guild_id,
+        "channel_id": channel_id,
+        "thread_id": thread_id,
+        "user": {
+            "id": user_id,
+            "display_name": display_name,
+            "is_bot": is_bot,
+        },
+        "event": event,
+        "metadata": {
+            "explicit": True,
+            "route": route,
+        },
+    }
+
+
 def _map_user(user: Any) -> BrainUser:
     return BrainUser(
         id=_string_id(getattr(user, "id", None)) or "unknown",
@@ -103,6 +187,70 @@ def _attachment_metadata(attachments: list[Any]) -> list[dict[str, Any]]:
             }
         )
     return metadata
+
+
+def _observation_attachment_metadata(attachments: list[Any]) -> list[dict[str, Any]]:
+    metadata: list[dict[str, Any]] = []
+    for attachment in attachments:
+        url = getattr(attachment, "url", None)
+        metadata.append(
+            {
+                "filename": getattr(attachment, "filename", None),
+                "content_type": getattr(attachment, "content_type", None),
+                "size": getattr(attachment, "size", None),
+                "url_exists": bool(url),
+            }
+        )
+    return metadata
+
+
+def _mention_metadata(mentions: list[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": _string_id(getattr(mention, "id", None)) or "unknown",
+            "display_name": _display_name(mention),
+            "is_bot": bool(getattr(mention, "bot", False)),
+        }
+        for mention in mentions
+    ]
+
+
+def _role_metadata(roles: list[Any]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for role in roles:
+        is_default = getattr(role, "is_default", False)
+        if callable(is_default):
+            is_default = is_default()
+        if is_default:
+            continue
+        result.append(
+            {
+                "id": _string_id(getattr(role, "id", None)) or "unknown",
+                "name": getattr(role, "name", None),
+            }
+        )
+    return result
+
+
+def _reply_to_id(message: Any) -> str | None:
+    reference = getattr(message, "reference", None)
+    if reference is None:
+        return None
+    message_id = getattr(reference, "message_id", None)
+    if message_id is not None:
+        return _string_id(message_id)
+    resolved = getattr(reference, "resolved", None)
+    return _string_id(getattr(resolved, "id", None))
+
+
+def _is_bot_mention(message: Any, bot_user_id: str | None) -> bool:
+    if not bot_user_id:
+        return bool(getattr(message, "mentions", []) or [])
+    for mention in getattr(message, "mentions", []) or []:
+        if _string_id(getattr(mention, "id", None)) == bot_user_id:
+            return True
+    content = str(getattr(message, "content", ""))
+    return f"<@{bot_user_id}>" in content or f"<@!{bot_user_id}>" in content
 
 
 def _memory_scope(

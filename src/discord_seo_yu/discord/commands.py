@@ -19,24 +19,102 @@ def register_commands(bot: "SeoYuDiscordBot") -> None:
     @bot.tree.command(name="status", description="Show bot and brain status.")
     async def status(interaction: discord.Interaction) -> None:
         health = await bot.safe_health()
+        health_ok = bool(health.get("ok", False))
         lines = [
             "Bot running: yes",
             f"Brain provider: {bot.brain_provider.name}",
-            f"Brain health: {'ok' if health.ok else 'failed'}",
-            f"Brain detail: {health.detail or '-'}",
+            f"Cogbot health: {'ok' if health_ok else 'failed'}",
+            f"Cogbot URL: {bot.config.cogbot_brain_url}",
+            f"Brain detail: {health.get('detail') or health.get('error') or '-'}",
+            f"Observe enabled: {bot.config.cogbot_observe_enabled}",
+            f"Proactive enabled: {bot.config.cogbot_proactive_enabled}",
+            f"Shadow mode: {bot.shadow_mode}",
+            f"Allowed channels: {', '.join(bot.config.discord_allowed_channels) or '(all)'}",
+            f"Hard cooldown seconds: {bot.config.discord_hard_send_cooldown_seconds}",
+            f"Max bot messages per hour: {bot.config.discord_max_bot_messages_per_hour}",
             f"Reply mode: {bot.config.bot_reply_mode}",
             f"Log dir: {bot.config.bot_log_dir}",
             f"Message content enabled: {bot.config.bot_enable_message_content}",
         ]
         await interaction.response.send_message("\n".join(lines))
 
+    @bot.tree.command(name="shadow_mode", description="Enable or disable social response shadow mode.")
+    @app_commands.describe(enabled="Whether Discord social response sends should stay disabled.")
+    async def shadow_mode(interaction: discord.Interaction, enabled: bool) -> None:
+        if not bot.is_admin_user(getattr(interaction.user, "id", None)):
+            await interaction.response.send_message("admin only", ephemeral=True)
+            return
+        bot.shadow_mode = enabled
+        await interaction.response.send_message(f"shadow_mode={bot.shadow_mode}", ephemeral=True)
+
+    @bot.tree.command(name="proactive_status", description="Show proactive scheduler status.")
+    async def proactive_status(interaction: discord.Interaction) -> None:
+        if bot.proactive_scheduler is None:
+            await interaction.response.send_message("proactive scheduler unavailable", ephemeral=True)
+            return
+        status_payload = bot.proactive_scheduler.status()
+        lines = [f"{key}: {value}" for key, value in status_payload.items()]
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @bot.tree.command(name="proactive_tick", description="Run one cogbot proactive tick for this channel.")
+    async def proactive_tick(interaction: discord.Interaction) -> None:
+        if not bot.is_admin_user(getattr(interaction.user, "id", None)):
+            await interaction.response.send_message("admin only", ephemeral=True)
+            return
+        if bot.proactive_scheduler is None:
+            await interaction.response.send_message("proactive scheduler unavailable", ephemeral=True)
+            return
+        if not bot.is_channel_allowed(getattr(interaction, "channel_id", None)):
+            await interaction.response.send_message("channel not allowed", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        decision = await bot.proactive_scheduler.tick_channel(interaction.channel, route="manual_tick")
+        await interaction.followup.send(_decision_summary(decision), ephemeral=True)
+
+    @bot.tree.command(name="last_decision", description="Show this channel's last social send decision.")
+    async def last_decision(interaction: discord.Interaction) -> None:
+        if bot.proactive_scheduler is None:
+            await interaction.response.send_message("proactive scheduler unavailable", ephemeral=True)
+            return
+        decision = bot.proactive_scheduler.last_decision(str(interaction.channel_id))
+        await interaction.response.send_message(_decision_summary(decision), ephemeral=True)
+
     @bot.tree.command(name="ask", description="Ask the configured brain provider.")
     @app_commands.describe(prompt="Prompt to send to the brain provider.")
     async def ask(interaction: discord.Interaction, prompt: str) -> None:
         await interaction.response.defer(thinking=True)
+        if hasattr(bot.brain_provider, "respond"):
+            if not bot.is_channel_allowed(getattr(interaction, "channel_id", None)):
+                await interaction.followup.send("channel not allowed", ephemeral=True)
+                return
+            decision = await bot.respond_to_slash_command(interaction, prompt)
+            if not decision.get("sent"):
+                if decision.get("shadow_mode") and decision.get("would_send"):
+                    await interaction.followup.send("shadow mode: response recorded, not sent.", ephemeral=True)
+                else:
+                    await interaction.followup.send("no response", ephemeral=True)
+            return
         request = build_slash_command_request(interaction, prompt)
         response = await bot.ask_brain(request)
         chunks = chunk_reply(response.reply)
         await interaction.followup.send(chunks[0])
         for chunk in chunks[1:]:
             await interaction.followup.send(chunk)
+
+
+def _decision_summary(decision: dict[str, object] | None) -> str:
+    if not decision:
+        return "no decision"
+    keys = [
+        "route",
+        "proposal_id",
+        "respond_request_id",
+        "response_id",
+        "should_speak",
+        "shadow_mode",
+        "would_send",
+        "sent",
+        "blocked_by_runtime_guard",
+        "suppress_reasons",
+    ]
+    return "\n".join(f"{key}: {decision.get(key)}" for key in keys if key in decision)
